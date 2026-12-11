@@ -36,7 +36,8 @@ const KEY_STRATEGY = (process.env.KEY_STRATEGY || 'round-robin').toLowerCase();
 const COOLDOWN_MS = Number(process.env.KEY_COOLDOWN_MS || 2000);   // park a key 2s after 429 / network error
 const DEAD_KEY_MS = 10 * 60 * 1000;                                // park a dead key (401/402/403) 10 min
 const RETRY_DELAY_MS = Number(process.env.RETRY_DELAY_MS || 300);  // pause between key attempts
-const HEADER_TIMEOUT_MS = Number(process.env.UPSTREAM_TIMEOUT_MS || 900000); // 15 minutes for NIM to answer
+const HEADER_TIMEOUT_MS = Number(process.env.UPSTREAM_TIMEOUT_MS || 150000); // 2.5 min per key for NIM to start answering
+const TOTAL_BUDGET_MS = Number(process.env.TOTAL_BUDGET_MS || 540000);     // give up after 9 min total, before the client's 15 min limit
 const MAX_ATTEMPTS_RAW = parseInt(process.env.MAX_KEY_ATTEMPTS, 10); // NaN when unset -> pool size
 
 // statuses meaning "this key can't serve right now -> try another one"
@@ -295,13 +296,14 @@ app.post('/v1/chat/completions', async (req, res) => {
 
   for (let attempt = 1; attempt <= attempts; attempt++) {
     if (attempt > 1) await new Promise(r => setTimeout(r, RETRY_DELAY_MS));
+    if (Date.now() - startedAt > TOTAL_BUDGET_MS) { lastErr = lastErr || 'time budget exceeded'; break; }
 
     const idx = pickKey(tried);
     if (idx === -1) break; // every key was already tried for this request
     tried.add(idx);
     const entry = pool[idx];
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), HEADER_TIMEOUT_MS);
+    const timer = setTimeout(() => controller.abort(), Math.min(HEADER_TIMEOUT_MS, Math.max(1000, TOTAL_BUDGET_MS - (Date.now() - startedAt))));
 
     try {
       const nimRes = await fetch(`${NIM_BASE}/chat/completions`, {
