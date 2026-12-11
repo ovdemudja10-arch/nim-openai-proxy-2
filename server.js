@@ -119,11 +119,7 @@ function logUsage(u, model) {
 // Streams NIM's SSE response to the client completely untouched, while
 // quietly watching the chunks so token usage can be logged when done.
 function pipeStreamWithUsage(nimRes, res, { model, inChars }) {
-  res.setHeader('Content-Type', 'text/event-stream');
-  res.setHeader('Cache-Control', 'no-cache');
-  res.setHeader('Connection', 'keep-alive');
-  res.setHeader('X-Accel-Buffering', 'no');
-  if (res.flushHeaders) res.flushHeaders();
+  startSSE(res); // no-op if already started
 
   const alive = () => !res.writableEnded && !res.destroyed; // client still there?
   const writeData = s => { if (alive()) res.write(`data: ${s}\n\n`); };
@@ -197,6 +193,39 @@ function pipeStreamWithUsage(nimRes, res, { model, inChars }) {
 }
 /* USAGE-END */
 
+// Open the SSE response immediately and send keep-alive comments while NIM
+// is still thinking, so the client/edge doesn't time out ("network error").
+function startSSE(res) {
+  if (res.sseStarted) return;
+  res.sseStarted = true;
+  res.setHeader('Content-Type', 'text/event-stream');
+  res.setHeader('Cache-Control', 'no-cache');
+  res.setHeader('Connection', 'keep-alive');
+  res.setHeader('X-Accel-Buffering', 'no');
+  res.flushHeaders();
+  res.write(': connected\n\n');
+  res.keepAlive = setInterval(() => {
+    if (!res.writableEnded && !res.destroyed) res.write(': keep-alive\n\n');
+  }, 10000);
+  res.on('close', () => clearInterval(res.keepAlive));
+}
+
+// Report an error in whichever form the response can still take.
+function sendError(res, status, text, fallbackMsg) {
+  if (res.sseStarted) {
+    if (!res.writableEnded && !res.destroyed) {
+      let msg = fallbackMsg;
+      try { msg = JSON.parse(text).error.message || msg; } catch {}
+      res.write(`data: ${JSON.stringify({ error: { message: msg, code: status } })}\n\n`);
+      res.write('data: [DONE]\n\n');
+      res.end();
+    }
+    clearInterval(res.keepAlive);
+    return;
+  }
+  res.status(status).type('application/json').send(text || JSON.stringify({ error: { message: fallbackMsg } }));
+}
+
 function checkAuth(req, res) {
   if (!PROXY_KEY) return true;
   const auth = req.headers.authorization || '';
@@ -257,6 +286,8 @@ app.post('/v1/chat/completions', async (req, res) => {
   };
   const payloadStr = JSON.stringify(payload); // built once, reused on every retry
 
+  if (isStream) startSSE(res);
+
   const attempts = Math.max(1, Math.min(pool.length,
     Number.isFinite(MAX_ATTEMPTS_RAW) ? MAX_ATTEMPTS_RAW : pool.length));
   const tried = new Set();
@@ -303,8 +334,7 @@ app.post('/v1/chat/completions', async (req, res) => {
       if (!nimRes.ok) {
         const errText = await nimRes.text().catch(() => '');
         console.log(`[upstream] HTTP ${nimRes.status}: ${errText.slice(0, 200)}`);
-        res.status(nimRes.status).type('application/json')
-          .send(errText || JSON.stringify({ error: { message: `NIM returned HTTP ${nimRes.status}` } }));
+        sendError(res, nimRes.status, errText, `NIM returned HTTP ${nimRes.status}`);
         return;
       }
 
@@ -345,9 +375,7 @@ app.post('/v1/chat/completions', async (req, res) => {
   }
 
   // every key failed - tell JanitorAI clearly instead of a broken stream
-  res.status(503).json({
-    error: { message: `All ${attempts} API key attempts failed. Last problem: ${lastErr || 'unknown'}` }
-  });
+  sendError(res, 503, '', `All ${attempts} API key attempts failed. Last problem: ${lastErr || 'unknown'}`);
 });
 
 app.use((req, res) => res.status(404).json({ error: { message: `${req.path} not found` } }));
