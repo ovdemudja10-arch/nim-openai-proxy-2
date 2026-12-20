@@ -15,7 +15,7 @@ const MODEL_MAP = {
   'gpt-3.5-turbo': 'deepseek-ai/deepseek-v4.1-flash',
   'gpt-4':         'moonshotai/kimi-k3.1-pro',
   'gpt-4-turbo':  'z-ai/glm-5.3-flash',
-  'gpt-4o':        'stepfun-ai/step-5-preview'
+  'gpt-4o':        'qwen/qwen4-35b-a3b'
 };
 
 /* ============================================================
